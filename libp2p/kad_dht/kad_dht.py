@@ -429,6 +429,53 @@ class KadDHT(Service):
         logger.info(f"Switched to {new_mode.value} mode")
         return self.mode
 
+    def _known_addrs(self, peer: ID) -> list[Multiaddr]:
+        """Best-effort address lookup, preferring our own live addresses."""
+        if peer == self.host.get_id():
+            return list(self.host.get_addrs())
+        try:
+            return list(self.host.get_peerstore().addrs(peer))
+        except Exception:
+            return []
+
+    def _find_node_reply_peers(self, target_key: bytes, requester: ID) -> list[ID]:
+        """
+        Order the peers for a FIND_NODE reply: the target first, then the peers
+        we know that are closest to it, minus the requester.
+
+        FIND_NODE carries a special exception for the target itself: when we
+        know its addresses it must be returned even if it is us, the requester,
+        or not a DHT server. That is how a peer asks the network for its own
+        observed addresses, and how the addresses of a client-mode peer stay
+        reachable. Peers we hold no addresses for are left as they were, since
+        returning a bare ID tells the requester nothing it can dial.
+        """
+        peers = [
+            p
+            for p in self.routing_table.find_local_closest_peers(target_key, 20)
+            if p != requester
+        ]
+        target = ID(target_key)
+        if not self._known_addrs(target):
+            return peers
+        if target in peers:
+            peers.remove(target)
+        peers.insert(0, target)
+        return peers
+
+    def _add_closer_peer(self, response: Message, peer: ID) -> None:
+        """Append ``peer`` and everything we know about it to a reply."""
+        peer_proto = response.closerPeers.add()
+        peer_proto.id = peer.to_bytes()
+        peer_proto.connection = Message.ConnectionType.CAN_CONNECT
+
+        for addr in self._known_addrs(peer):
+            peer_proto.addrs.append(addr.to_bytes())
+
+        envelope = self.host.get_peerstore().get_peer_record(peer)
+        if envelope is not None:
+            peer_proto.signedRecord = envelope.marshal_envelope()
+
     async def handle_stream(self, stream: INetStream) -> None:
         """
         Handle an incoming DHT stream using varint length prefixes.
@@ -478,12 +525,6 @@ class KadDHT(Service):
                     # Get target key directly from protobuf
                     target_key = message.key
 
-                    # Find closest peers to the target key
-                    closest_peers = self.routing_table.find_local_closest_peers(
-                        target_key, 20
-                    )
-                    logger.debug(f"Found {len(closest_peers)} peers close to target")
-
                     # Consume the source signed_peer_record if sent
                     if not maybe_consume_signed_record(message, self.host, peer_id):
                         logger.error(
@@ -492,40 +533,15 @@ class KadDHT(Service):
                         await stream.close()
                         return
 
+                    reply_peers = self._find_node_reply_peers(target_key, peer_id)
+                    logger.debug(f"Replying to FIND_NODE with {len(reply_peers)} peers")
+
                     # Build response message with protobuf
                     response = Message()
                     response.type = Message.MessageType.FIND_NODE
 
-                    # Add closest peers to response
-                    for peer in closest_peers:
-                        # Skip if the peer is the requester
-                        if peer == peer_id:
-                            continue
-
-                        # Add peer to closerPeers field
-                        peer_proto = response.closerPeers.add()
-                        peer_proto.id = peer.to_bytes()
-                        peer_proto.connection = Message.ConnectionType.CAN_CONNECT
-
-                        # Add addresses if available
-                        try:
-                            addrs = self.host.get_peerstore().addrs(peer)
-                            if addrs:
-                                for addr in addrs:
-                                    peer_proto.addrs.append(addr.to_bytes())
-                        except Exception:
-                            pass
-
-                        # Add the signed-peer-record for each peer in the peer-proto
-                        # if cached in the peerstore
-                        closer_peer_envelope = (
-                            self.host.get_peerstore().get_peer_record(peer)
-                        )
-
-                        if closer_peer_envelope is not None:
-                            peer_proto.signedRecord = (
-                                closer_peer_envelope.marshal_envelope()
-                            )
+                    for peer in reply_peers:
+                        self._add_closer_peer(response, peer)
 
                     # Create sender_signed_peer_record
                     envelope_bytes, _ = env_to_send_in_RPC(self.host)

@@ -679,3 +679,51 @@ async def test_register_validator(dht_pair: tuple[KadDHT, KadDHT]):
 
         # Reset to default
         dht_a.validator.strict_validation = False
+
+
+@pytest.mark.trio
+async def test_find_node_reply_includes_requester_asking_for_itself(
+    dht_pair: tuple[KadDHT, KadDHT],
+):
+    """
+    A peer asking for its own ID gets itself back, addresses included.
+
+    This is the FIND_NODE target exception: it is how a peer asks the network
+    what its own observed addresses are.
+    """
+    dht_a, dht_b = dht_pair
+    a_id = dht_a.host.get_id()
+
+    reply_peers = dht_b._find_node_reply_peers(a_id.to_bytes(), a_id)
+
+    assert reply_peers[0] == a_id
+    assert dht_b._known_addrs(a_id) != []
+
+
+@pytest.mark.trio
+async def test_find_node_reply_excludes_requester_from_closest(
+    dht_pair: tuple[KadDHT, KadDHT],
+):
+    """The requester is not echoed back as a generic closer peer."""
+    dht_a, dht_b = dht_pair
+    a_id = dht_a.host.get_id()
+    unrelated_key = hashlib.sha256(b"unrelated-target").digest()
+
+    reply_peers = dht_b._find_node_reply_peers(unrelated_key, a_id)
+
+    assert a_id not in reply_peers
+
+
+@pytest.mark.trio
+async def test_find_node_reply_omits_target_we_have_no_addresses_for(
+    dht_pair: tuple[KadDHT, KadDHT],
+):
+    """An unknown target is not prepended: a bare ID is nothing the peer can dial."""
+    dht_a, dht_b = dht_pair
+    unknown_id = ID.from_pubkey(create_new_key_pair().public_key)
+
+    reply_peers = dht_b._find_node_reply_peers(
+        unknown_id.to_bytes(), dht_a.host.get_id()
+    )
+
+    assert unknown_id not in reply_peers
